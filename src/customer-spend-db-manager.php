@@ -8,21 +8,36 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class CustomerSpendDBManager {
 
+    private static function get_allowed_statuses() {
+        $statuses = ['wc-pending', 'wc-completed', 'wc-processing', 'wc-failed', 'wc-on-hold', 'wc-refunded'];
+        return "('" . implode("', '", $statuses) .  "')";
+    }
+
     private static function single_customer($params) {
         global $wpdb;
-        $customer_id  = $params['customer_id'];
+        $customer_id  = (int) $params['customer_id'];
+        $statuses = self::get_allowed_statuses();
 
         $sql = "
             SELECT 
-                customer_id,
-                GROUP_CONCAT(id ORDER BY date_created_gmt DESC) AS order_ids,
-                SUM(total_amount) AS total_spend
-            FROM {$wpdb->prefix}wc_orders
+                o.customer_id AS customer_id,
+                GROUP_CONCAT(
+                    DISTINCT (CASE WHEN o.type = 'shop_order' THEN o.id END)
+                    ORDER BY o.date_created_gmt DESC
+                ) AS order_ids,
+                SUM(o.total_amount) + IFNULL(SUM(r.total_refund), 0) AS total_spend
+            FROM {$wpdb->prefix}wc_orders AS o
+            LEFT JOIN (
+                SELECT parent_order_id, SUM(total_amount) AS total_refund 
+                FROM {$wpdb->prefix}wc_orders 
+                WHERE type = 'shop_order_refund' 
+                GROUP BY parent_order_id
+            ) AS r ON r.parent_order_id = o.id
             WHERE 
-                type = 'shop_order'
-                AND status IN ('wc-pending', 'wc-completed', 'wc-processing', 'wc-failed', 'wc-on-hold')
-                AND customer_id > 0
-                AND customer_id = %d
+                o.type = 'shop_order'
+                AND o.status IN $statuses
+                AND o.customer_id > 0
+                AND o.customer_id = %d
         ";
 
         $query_args = [$customer_id];
@@ -35,7 +50,7 @@ class CustomerSpendDBManager {
                 ? get_gmt_from_date($params['end_date'] . ' 23:59:59')
                 : gmdate('Y-m-d H:i:s'); // fallback to now
 
-            $sql .= " AND date_created_gmt BETWEEN %s AND %s";
+            $sql .= " AND o.date_created_gmt BETWEEN %s AND %s";
             $query_args[] = $start_gmt;
             $query_args[] = $end_gmt;
         }
@@ -66,18 +81,20 @@ class CustomerSpendDBManager {
         $end_date = $params["end_date"];
         $start_gmt = get_gmt_from_date( $start_date . ' 00:00:00' );
         $end_gmt   = get_gmt_from_date( $end_date . ' 23:59:59' );
-        $order_by = isset($params['order']) && $params['order'] == 'asc' ? "ASC" : "DESC";
+        $order_by = (isset($params['order']) && $params['order'] == 'asc') ? "ASC" : "DESC";
 
         $limit  = isset($params['limit']) ? (int) $params['limit'] : 20;
         $offset = isset($params['offset']) ? (int) $params['offset'] : 0;
+
+        $statuses = self::get_allowed_statuses();
 
         $count_sql = "
             SELECT 
                 COUNT(DISTINCT customer_id)
             FROM {$wpdb->prefix}wc_orders
             WHERE 
-                type = 'shop_order'
-                AND status IN ('wc-pending', 'wc-completed', 'wc-processing', 'wc-failed', 'wc-on-hold')
+                type IN ('shop_order')
+                AND status IN $statuses
                 AND date_created_gmt BETWEEN %s AND %s
                 AND customer_id > 0
         ";
@@ -87,16 +104,25 @@ class CustomerSpendDBManager {
         // COUNT(id) AS order_count,
         $sql = "
             SELECT 
-                customer_id,
-                GROUP_CONCAT(id ORDER BY date_created_gmt DESC) AS order_ids,
-                SUM(total_amount) AS total_spend
-            FROM {$wpdb->prefix}wc_orders
+                o.customer_id AS customer_id,
+                GROUP_CONCAT(
+                    DISTINCT (CASE WHEN o.type = 'shop_order' THEN o.id END)
+                    ORDER BY o.date_created_gmt DESC
+                ) AS order_ids,
+                SUM(o.total_amount) + IFNULL(SUM(r.total_refund), 0) AS total_spend
+            FROM {$wpdb->prefix}wc_orders AS o
+            LEFT JOIN (
+                SELECT parent_order_id, SUM(total_amount) AS total_refund 
+                FROM {$wpdb->prefix}wc_orders 
+                WHERE type = 'shop_order_refund' 
+                GROUP BY parent_order_id
+            ) AS r ON r.parent_order_id = o.id
             WHERE 
-                type = 'shop_order'
-                AND status IN ('wc-pending', 'wc-completed', 'wc-processing', 'wc-failed', 'wc-on-hold')
-                AND date_created_gmt BETWEEN %s AND %s
-                AND customer_id > 0
-            GROUP BY customer_id
+                o.type = 'shop_order'
+                AND o.status IN $statuses
+                AND o.date_created_gmt BETWEEN %s AND %s
+                AND o.customer_id > 0
+            GROUP BY o.customer_id
             ORDER BY total_spend $order_by
             LIMIT %d OFFSET %d
         ";
@@ -107,7 +133,7 @@ class CustomerSpendDBManager {
         );
 
         $data = array(
-            "count" => $count,
+            "count" => (int) $count,
             "data" => $results
         );
 
